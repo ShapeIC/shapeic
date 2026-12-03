@@ -10,8 +10,8 @@ members = [
 
 [workspace.package]
 version = "0.1.0"
-license = ""
+license = "Apache-2.0"
 categories = ["science"]
 edition = "2024"
 rust-version = "1.92"
-repository = "https://github.com/hm-aemy/shapeic#"
+repository = "https://github.com/ShapeIC/shapeic"
