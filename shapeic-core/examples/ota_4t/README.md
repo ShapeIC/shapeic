@@ -23,9 +23,9 @@ electrical baseline prepares the frequency-independent MNA once, instantiates a
 numerical `G` matrix for each candidate, stamps the intrinsic MOS matrix plus
 `cgsol`, `cgdol`, `cjs`, and `cjd` into a numerical `C` matrix, and solves
 `(G+jwC)x=z` by complex LU at every requested frequency. The layout-aware path
-starts from the base MNA, stamps the physical `G+sC` matrices followed by the
-same complete compact-model capacitances, and obtains a symbolic transfer
-function with the direct MNA solver before evaluating the adaptive frequencies.
+instantiates the same prepared MNA, stamps the physical `G+sC` matrices
+followed by the same complete compact-model capacitances, and solves it the
+same way at the adaptive frequencies.
 The terminal prints aligned electrical and layout-aware tables with DC gain,
 -3 dB bandwidth, unity-gain frequency, phase margin, and the number of evaluated
 frequencies. Because both paths share the same compact-model base, the
@@ -44,19 +44,19 @@ The NMOS source is connected to `IBIAS`, while its bulk and the PCell substrate
 tap are connected to `VSS`. Therefore each differential-pair LUT query uses
 `VBS = VSS - VS = -VS`; the PMOS source and bulk remain tied to `VDD`.
 
-The electrical numeric path stores capacitances directly in farads and forms
-`G+j*2*pi*f*C` without symbolic substitution. The layout-aware path preserves
-the original symbolic representation used by this example: it stamps
-capacitances in farads and substitutes `s = j*2*pi*f`.
+Both paths store capacitances directly in farads and form `G+j*2*pi*f*C`
+numerically. Until December 2026 the layout-aware path solved the MNA in closed
+form with Symbolica and evaluated the resulting transfer function; that
+dependency is now optional (`--features symbolic` on `shapeic-mna`), and both
+paths are numeric.
 
 Candidates outside any physical axis, including `nf > 20`, remain visible and
 are marked as excluded from the physical and difference tables. Their
 electrical AC result remains available.
 
-Charge-conserving physical capacitance matrices can leave a removable common
-factor of `s` in the symbolic transfer function. If direct substitution at
-`s=0` produces `0/0`, the reported DC gain uses the already evaluated 1 Hz
-response as its low-frequency limit.
+Charge-conserving physical capacitance matrices can make the MNA singular at
+exactly `s=0`. If the DC solve is singular, the reported DC gain uses the
+already evaluated 1 Hz response as its low-frequency limit.
 
 The example requires the nine independent intrinsic coefficients
 `cgg,cgd,cgs`, `cdg,cdd,cds`, and `csg,csd,css`. Shapeic reconstructs the

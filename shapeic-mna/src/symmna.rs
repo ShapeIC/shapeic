@@ -3,14 +3,13 @@
 //! This module generates the symbolic MNA representation of a SPICE-like
 //! circuit netlist.
 //!
-//! The implementation is adapted from the Python SymMNA project and uses
-//! Symbolica for symbolic manipulation.
-use symbolica::atom::Atom;
-use symbolica::prelude::{Matrix, parse};
-use symbolica::domains::atom::AtomField;
+//! The implementation is adapted from the Python SymMNA project. Matrix
+//! entries are polynomial [`Expr`] values in the element parameters and the
+//! Laplace variable `s`.
+use crate::expr::{Expr, ExprMatrix};
 
-/// Definition of a Vector
-pub type Vector = Vec<Atom>;
+/// Names of the MNA unknowns, such as `v1` or `I_V1`, in matrix order.
+pub type Vector = Vec<String>;
 
 /// Errors that may occur while parsing a netlist or constructing the MNA system.
 #[derive(Debug)]
@@ -73,11 +72,11 @@ pub struct SmnaResult {
     /// Human-readable summary of the parsed netlist.
     pub report: String,
     /// Symbolic MNA system matrix `A`.
-    pub a: Matrix<AtomField>,
+    pub a: ExprMatrix,
     /// Ordered vector of MNA unknowns `x`.
     pub x: Vector,
     /// Right-hand-side excitation vector `z`.
-    pub z: Matrix<AtomField>,
+    pub z: ExprMatrix,
 }
 
 #[derive(Debug, Default)]
@@ -103,7 +102,7 @@ struct Branch {
     cp_node: Option<usize>,
     cn_node: Option<usize>,
     vout: Option<usize>,
-    value: Option<Atom>,
+    value: Option<Expr>,
     vname: Option<String>,
     lname1: Option<String>,
     lname2: Option<String>,
@@ -160,61 +159,63 @@ pub fn smna(net_list: &str) -> Result<SmnaResult, SmnaError> {
         + counts.num_ind
         + counts.num_cccs;
 
-    let mut g = Matrix::new(num_nodes,  num_nodes, AtomField::new());
-    let mut b = Matrix::new(num_nodes, i_unk, AtomField::new());
-    let mut c = Matrix::new(i_unk, num_nodes, AtomField::new());
-    let mut d = Matrix::new(i_unk, i_unk, AtomField::new());
-    let mut i_vec = Matrix::new(num_nodes, 1, AtomField::new());
-    let mut ev = Matrix::new(i_unk, 1, AtomField::new());
+    let num_nodes = num_nodes as usize;
+    let i_unk_count = i_unk as usize;
+    let mut g = ExprMatrix::new(num_nodes, num_nodes);
+    let mut b = ExprMatrix::new(num_nodes, i_unk_count);
+    let mut c = ExprMatrix::new(i_unk_count, num_nodes);
+    let mut d = ExprMatrix::new(i_unk_count, i_unk_count);
+    let mut i_vec = ExprMatrix::new(num_nodes, 1);
+    let mut ev = ExprMatrix::new(i_unk_count, 1);
 
-    stamp_g(&df, &mut g);
+    stamp_g(&df, &mut g)?;
     stamp_b(&df, &mut b, i_unk)?;
     stamp_c(&df, &df2, &mut c, i_unk)?;
     stamp_d(&df, &df2, &mut d, i_unk)?;
     stamp_i(&df, &mut i_vec);
     stamp_ev(&df, &mut ev);
 
-    let mut x = Vec::with_capacity(usize::try_from(num_nodes + i_unk).expect("vector capacity does not fit in usize"));
+    let mut x = Vec::with_capacity(num_nodes + i_unk_count);
     for node in 1..=num_nodes {
-        x.push(parse!((format!("v{node}")).as_str()));
+        x.push(format!("v{node}"));
     }
     for unknown in &df2 {
-        x.push(parse!((format!("I_{}", unknown.element)).as_str()));
+        x.push(format!("I_{}", unknown.element));
     }
 
-    let mut z = Matrix::new(num_nodes + i_unk, 1, AtomField::new());
+    let mut z = ExprMatrix::new(num_nodes + i_unk_count, 1);
     for row in 0..num_nodes {
         z[(row, 0)] = i_vec[(row, 0)].clone();
     }
 
-    for row in 0..i_unk {
+    for row in 0..i_unk_count {
         z[(num_nodes + row, 0)] = ev[(row, 0)].clone();
     }
 
-    let mut a = Matrix::new(num_nodes + i_unk, num_nodes + i_unk, AtomField::new());
+    let mut a = ExprMatrix::new(num_nodes + i_unk_count, num_nodes + i_unk_count);
     for row in 0..num_nodes {
         for col in 0..num_nodes {
             a[(row, col)] = g[(row, col)].clone();
         }
     }
     for row in 0..num_nodes {
-        for col in 0..i_unk {
+        for col in 0..i_unk_count {
             a[(row, num_nodes + col)] = b[(row, col)].clone();
         }
     }
-    for row in 0..i_unk {
+    for row in 0..i_unk_count {
         for col in 0..num_nodes {
             a[(num_nodes + row, col)] = c[(row, col)].clone();
         }
     }
-    for row in 0..i_unk {
-        for col in 0..i_unk {
+    for row in 0..i_unk_count {
+        for col in 0..i_unk_count {
             a[(num_nodes + row, num_nodes + col)] = d[(row, col)].clone();
         }
     }
 
     Ok(SmnaResult {
-        report: report(&counts, line_cnt, num_nodes as usize, i_unk as usize),
+        report: report(&counts, line_cnt, num_nodes, i_unk_count),
         a,
         x,
         z,
@@ -377,13 +378,15 @@ fn parse_node(token: &str) -> Result<usize, SmnaError> {
     })
 }
 
-fn parse_value(token: &str) -> Result<Atom, SmnaError> {
+fn parse_value(token: &str) -> Result<Expr, SmnaError> {
     if token.is_empty() {
         Err(SmnaError::BadValue {
             token: token.to_string(),
         })
     } else {
-        Ok(parse!(token))
+        Expr::parse(token).map_err(|_| SmnaError::BadValue {
+            token: token.to_string(),
+        })
     }
 }
 
@@ -434,7 +437,7 @@ fn count_nodes(df: &[Branch], line_cnt: usize) -> Result<u32, SmnaError> {
         }
     }
 
-    Ok(matrix_index(largest))
+    Ok(u32::try_from(largest).expect("MNA matrix index exceeds u32"))
 }
 
 fn current_unknowns(df: &[Branch]) -> Vec<CurrentUnknown> {
@@ -447,7 +450,7 @@ fn current_unknowns(df: &[Branch]) -> Vec<CurrentUnknown> {
         })
         .collect()
 }
-fn branch_symbol(branch: &Branch, lowercase: bool) -> Atom {
+fn branch_symbol(branch: &Branch, lowercase: bool) -> Expr {
     branch.value.clone().unwrap_or_else(|| {
         let name = if lowercase {
             branch.element.to_lowercase()
@@ -455,18 +458,16 @@ fn branch_symbol(branch: &Branch, lowercase: bool) -> Atom {
             branch.element.clone()
         };
 
-        parse!(name.as_str())
+        Expr::symbol(&name)
     })
 }
 
-fn idx(node: usize) -> u32 {
-    u32::try_from(node - 1)
-        .expect("node index does not fit in u32")
+fn idx(node: usize) -> usize {
+    node - 1
 }
 
-fn stamp_g(df: &[Branch], g_matrix: &mut Matrix<AtomField>) {
-    let s = parse!("s");
-    let one = parse!("1");
+fn stamp_g(df: &[Branch], g_matrix: &mut ExprMatrix) -> Result<(), SmnaError> {
+    let s = Expr::symbol("s");
 
     for branch in df {
         let kind = branch.kind();
@@ -476,10 +477,12 @@ fn stamp_g(df: &[Branch], g_matrix: &mut Matrix<AtomField>) {
         let cn1 = branch.cp_node.unwrap_or(0);
         let cn2 = branch.cn_node.unwrap_or(0);
 
-        let g: Atom = match kind {
+        let g: Expr = match kind {
             'R' => {
                 let r = branch_symbol(branch, false);
-                &one / &r
+                r.recip().ok_or_else(|| SmnaError::BadValue {
+                    token: r.to_string(),
+                })?
             }
             'C' => {
                 let c = branch_symbol(branch, false);
@@ -517,9 +520,11 @@ fn stamp_g(df: &[Branch], g_matrix: &mut Matrix<AtomField>) {
             }
         }
     }
+
+    Ok(())
 }
 
-fn stamp_b(df: &[Branch], b: &mut Matrix<AtomField>, i_unk: u32) -> Result<(), SmnaError> {
+fn stamp_b(df: &[Branch], b: &mut ExprMatrix, i_unk: u32) -> Result<(), SmnaError> {
     let mut sn = 0;
 
     for branch in df {
@@ -535,7 +540,7 @@ fn stamp_b(df: &[Branch], b: &mut Matrix<AtomField>, i_unk: u32) -> Result<(), S
             }
             'O' => {
                 if let Some(vout) = branch.vout.filter(|&vout| vout != 0) {
-                    b[(idx(vout), sn as u32)] = parse!("1");
+                    b[(idx(vout), sn)] = Expr::num(1.0);
                 }
                 sn += 1;
             }
@@ -546,17 +551,17 @@ fn stamp_b(df: &[Branch], b: &mut Matrix<AtomField>, i_unk: u32) -> Result<(), S
     check_source_count("B", sn, i_unk)
 }
 
-fn stamp_current_column(matrix: &mut Matrix<AtomField>, col: usize, n1: usize, n2: usize) {
+fn stamp_current_column(matrix: &mut ExprMatrix, col: usize, n1: usize, n2: usize) {
     if n1 != 0 {
-        matrix[(idx(n1), col as u32)] = parse!("1");
+        matrix[(idx(n1), col)] = Expr::num(1.0);
     }
     if n2 != 0 {
-        matrix[(idx(n2), col as u32)] = parse!("-1");
+        matrix[(idx(n2), col)] = Expr::num(-1.0);
     }
 }
 
 fn check_source_count(matrix_name: &str, sn: usize, i_unk: u32) -> Result<(), SmnaError> {
-    if sn as u32 == i_unk {
+    if sn == i_unk as usize {
         Ok(())
     } else {
         Err(SmnaError::MissingBranch {
@@ -568,7 +573,7 @@ fn check_source_count(matrix_name: &str, sn: usize, i_unk: u32) -> Result<(), Sm
 fn stamp_c(
     df: &[Branch],
     df2: &[CurrentUnknown],
-    c: &mut Matrix<AtomField>,
+    c: &mut ExprMatrix,
     i_unk: u32,
 ) -> Result<(), SmnaError> {
     let mut sn = 0;
@@ -596,10 +601,10 @@ fn stamp_c(
                 );
                 let gain = branch_symbol(branch, true);
                 if let Some(cn1) = branch.cp_node.filter(|&cn1| cn1 != 0) {
-                    c[(sn as u32, idx(cn1))] = -&gain;
+                    c[(sn, idx(cn1))] = -&gain;
                 }
                 if let Some(cn2) = branch.cn_node.filter(|&cn2| cn2 != 0) {
-                    c[(sn as u32, idx(cn2))] = gain;
+                    c[(sn, idx(cn2))] = gain;
                 }
                 sn += 1;
             }
@@ -611,40 +616,40 @@ fn stamp_c(
     check_source_count("C", sn, i_unk)
 }
 
-fn stamp_current_row(matrix: &mut Matrix<AtomField>, row: usize, n1: usize, n2: usize) {
+fn stamp_current_row(matrix: &mut ExprMatrix, row: usize, n1: usize, n2: usize) {
     if n1 != 0 {
-        matrix[(row as u32, idx(n1))] = parse!("1");
+        matrix[(row, idx(n1))] = Expr::num(1.0);
     }
     if n2 != 0 {
-        matrix[(row as u32, idx(n2))] = parse!("-1");
+        matrix[(row, idx(n2))] = Expr::num(-1.0);
     }
 }
 
 fn stamp_d(
     df: &[Branch],
     df2: &[CurrentUnknown],
-    d: &mut Matrix<AtomField>,
+    d: &mut ExprMatrix,
     i_unk: u32,
 ) -> Result<(), SmnaError> {
     let mut sn = 0;
-    let s = parse!("s");
+    let s = Expr::symbol("s");
 
     for branch in df {
         match branch.kind() {
             'V' | 'O' | 'E' => sn += 1,
             'L' => {
-                d[(sn as u32, sn as u32)] += &s*-branch_symbol(branch, false);
+                d[(sn, sn)] -= &s * &branch_symbol(branch, false);
                 sn += 1;
             }
             'H' => {
                 let index = find_vname(df2, branch.vname.as_deref().unwrap_or(""))?;
-                d[(sn as u32, index as u32)] += -branch_symbol(branch, true);
+                d[(sn, index)] += -branch_symbol(branch, true);
                 sn += 1;
             }
             'F' => {
                 let index = find_vname(df2, branch.vname.as_deref().unwrap_or(""))?;
-                d[(sn as u32, index as u32)] += -branch_symbol(branch, true);
-                d[(sn as u32, sn as u32)] = parse!("1");
+                d[(sn, index)] += -branch_symbol(branch, true);
+                d[(sn, sn)] = Expr::num(1.0);
                 sn += 1;
             }
             'K' => {
@@ -655,9 +660,9 @@ fn stamp_d(
                     .to_lowercase()
                     .trim_start_matches('k')
                     .to_string();
-                let mutual = &s*-parse!((format!("M{suffix}")).as_str());
-                d[(ind1 as u32, ind2 as u32)] += &mutual;
-                d[(ind2 as u32, ind1 as u32)] += mutual;
+                let mutual = -(&s * &Expr::symbol(&format!("M{suffix}")));
+                d[(ind1, ind2)] += &mutual;
+                d[(ind2, ind1)] += mutual;
             }
             _ => {}
         }
@@ -675,7 +680,7 @@ fn find_vname(df2: &[CurrentUnknown], name: &str) -> Result<usize, SmnaError> {
         })
 }
 
-fn stamp_i(df: &[Branch], i_vec: &mut Matrix<AtomField>) {
+fn stamp_i(df: &[Branch], i_vec: &mut ExprMatrix) {
     for branch in df {
         if branch.kind() != 'I' {
             continue;
@@ -694,11 +699,11 @@ fn stamp_i(df: &[Branch], i_vec: &mut Matrix<AtomField>) {
     }
 }
 
-fn stamp_ev(df: &[Branch], ev: &mut Matrix<AtomField>) {
+fn stamp_ev(df: &[Branch], ev: &mut ExprMatrix) {
     let mut sn = 0;
     for branch in df {
         if branch.kind() == 'V' {
-            ev[(sn as u32, 0)] = branch_symbol(branch, false);
+            ev[(sn, 0)] = branch_symbol(branch, false);
             sn += 1;
         }
     }
@@ -735,9 +740,6 @@ number of K - Coupled inductors: {}\n",
     )
 }
 
-fn matrix_index(index: usize) -> u32 {
-    u32::try_from(index)
-        .expect("MNA matrix index exceeds u32")
-}
+
 
 

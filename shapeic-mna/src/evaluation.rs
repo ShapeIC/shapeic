@@ -1,28 +1,34 @@
-use std::collections::{BTreeMap, BTreeSet};
+//! Compiled evaluation of single MNA expressions.
+use std::collections::BTreeSet;
 use std::error::Error;
 use std::fmt;
 
-use symbolica::prelude::{Atom, AtomCore, EvaluationError, ExpressionEvaluator};
+use crate::expr::{CompiledExpr, Expr};
 
-/// A compiled real-valued Symbolica expression that reuses its evaluation stack.
+/// A compiled real-valued expression with a fixed parameter order.
 #[derive(Clone, Debug)]
 pub struct PreparedRealEvaluator {
     parameter_names: Vec<String>,
-    evaluator: ExpressionEvaluator<f64>,
+    expression: CompiledExpr,
 }
 
+/// Errors returned while preparing or evaluating a [`PreparedRealEvaluator`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PreparedEvaluationError {
+    /// The requested parameters do not match the expression's symbols.
     ParameterMismatch {
+        /// Symbols found in the expression, sorted by name.
         expected: Vec<String>,
+        /// Parameter order given by the caller.
         actual: Vec<String>,
     },
+    /// The number of values does not match the number of parameters.
     InvalidParameterCount {
+        /// Number of prepared parameters.
         expected: usize,
+        /// Number of values received.
         actual: usize,
     },
-    NonRealCoefficients,
-    Symbolica(EvaluationError),
 }
 
 impl PreparedRealEvaluator {
@@ -30,52 +36,36 @@ impl PreparedRealEvaluator {
     ///
     /// The requested names must match all free symbols in the expression exactly.
     pub fn new(
-        expression: &Atom,
+        expression: &Expr,
         parameter_order: &[&str],
     ) -> Result<Self, PreparedEvaluationError> {
-        let mut symbols_by_name = expression
-            .get_all_symbols(false)
-            .into_iter()
-            .map(|symbol| (symbol.to_string(), Atom::from(symbol)))
-            .collect::<BTreeMap<_, _>>();
-        let expected = symbols_by_name.keys().cloned().collect::<Vec<_>>();
+        let expected_set = expression.symbols();
         let actual = parameter_order
             .iter()
             .map(|parameter| (*parameter).to_owned())
             .collect::<Vec<_>>();
-        let actual_unique = actual.iter().cloned().collect::<BTreeSet<_>>();
-        let expected_set = expected.iter().cloned().collect::<BTreeSet<_>>();
-        if actual.len() != actual_unique.len() || actual_unique != expected_set {
-            return Err(PreparedEvaluationError::ParameterMismatch { expected, actual });
+        let actual_set = actual.iter().cloned().collect::<BTreeSet<_>>();
+        if actual.len() != actual_set.len() || actual_set != expected_set {
+            return Err(PreparedEvaluationError::ParameterMismatch {
+                expected: expected_set.into_iter().collect(),
+                actual,
+            });
         }
-
-        let symbols = parameter_order
-            .iter()
-            .map(|parameter| {
-                symbols_by_name
-                    .remove(*parameter)
-                    .expect("validated parameter must have a matching symbol")
-            })
-            .collect::<Vec<_>>();
-        let evaluator = expression.evaluator(&symbols).build()?;
-        if !evaluator.is_real() {
-            return Err(PreparedEvaluationError::NonRealCoefficients);
-        }
-        let evaluator = evaluator.map_coeff(&|coefficient| coefficient.re.to_f64());
 
         Ok(Self {
             parameter_names: actual,
-            evaluator,
+            expression: expression
+                .compile(parameter_order)
+                .expect("validated parameters must cover every symbol"),
         })
     }
 
+    /// Returns the parameter names in evaluation order.
     pub fn parameter_names(&self) -> &[String] {
         &self.parameter_names
     }
 
-    /// Evaluates the prepared expression without rebuilding its instruction graph.
-    ///
-    /// The mutable receiver lets Symbolica reuse its internal scratch stack.
+    /// Evaluates the prepared expression for `values` in parameter order.
     pub fn evaluate(&mut self, values: &[f64]) -> Result<f64, PreparedEvaluationError> {
         if values.len() != self.parameter_names.len() {
             return Err(PreparedEvaluationError::InvalidParameterCount {
@@ -83,10 +73,7 @@ impl PreparedRealEvaluator {
                 actual: values.len(),
             });
         }
-
-        let mut result = [0.0];
-        self.evaluator.try_evaluate(values, &mut result)?;
-        Ok(result[0])
+        Ok(self.expression.evaluate(values))
     }
 }
 
@@ -103,37 +90,24 @@ impl fmt::Display for PreparedEvaluationError {
                     "expected {expected} parameter values, received {actual}"
                 )
             }
-            Self::NonRealCoefficients => {
-                formatter.write_str("expression contains non-real coefficients")
-            }
-            Self::Symbolica(error) => write!(formatter, "could not evaluate expression: {error}"),
         }
     }
 }
 
-impl Error for PreparedEvaluationError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Symbolica(error) => Some(error),
-            _ => None,
-        }
-    }
-}
-
-impl From<EvaluationError> for PreparedEvaluationError {
-    fn from(error: EvaluationError) -> Self {
-        Self::Symbolica(error)
-    }
-}
+impl Error for PreparedEvaluationError {}
 
 #[cfg(test)]
 mod tests {
     use super::{PreparedEvaluationError, PreparedRealEvaluator};
-    use symbolica::prelude::parse;
+    use crate::expr::Expr;
+
+    fn parse(source: &str) -> Expr {
+        Expr::parse(source).unwrap()
+    }
 
     #[test]
     fn evaluates_parameters_in_the_requested_order() {
-        let expression = parse!("a*b+c");
+        let expression = parse("a*b+c");
         let mut evaluator =
             PreparedRealEvaluator::new(&expression, &["c", "a", "b"]).expect("should prepare");
 
@@ -143,7 +117,7 @@ mod tests {
 
     #[test]
     fn reuses_the_evaluator_with_new_values() {
-        let expression = parse!("a*b+c");
+        let expression = parse("a*b+c");
         let mut evaluator =
             PreparedRealEvaluator::new(&expression, &["c", "a", "b"]).expect("should prepare");
 
@@ -153,7 +127,7 @@ mod tests {
 
     #[test]
     fn rejects_missing_extra_and_duplicate_parameters() {
-        let expression = parse!("a*b+c");
+        let expression = parse("a*b+c");
 
         for parameters in [
             &["a", "b"][..],
@@ -169,7 +143,7 @@ mod tests {
 
     #[test]
     fn rejects_an_incorrect_value_count() {
-        let expression = parse!("a*b+c");
+        let expression = parse("a*b+c");
         let mut evaluator =
             PreparedRealEvaluator::new(&expression, &["a", "b", "c"]).expect("should prepare");
 

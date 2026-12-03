@@ -2524,7 +2524,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires the external Symbolica runtime used by numerical MNA preparation"]
     fn explores_compatible_candidates_and_keeps_only_accepted_provenance() {
         let macro_ = macro_();
         let primitives = primitive_catalog();
@@ -2750,7 +2749,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires the external Symbolica runtime used by numerical MNA preparation"]
     fn explores_a_child_then_uses_only_its_compact_model_in_the_parent() {
         let primitives = primitive_catalog();
         let child = Macro::new(

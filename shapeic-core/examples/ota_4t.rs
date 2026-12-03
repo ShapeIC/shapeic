@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use ndarray::Array2;
+#[cfg(test)]
+use num_complex::Complex;
 use num_complex::Complex64;
 #[cfg(test)]
 use shapeic_core::analysis::AcMetrics;
@@ -19,11 +21,8 @@ use shapeic_lut::{
     Axis, DeviceLut, Expr, LookupTable, LutError, MosCapacitanceMatrix, MosExtrinsicCapacitances,
     OperatingPoint,
 };
-use shapeic_mna::mna::{MnaResult, mna, mna_solve, stamp_port_admittance};
+use shapeic_mna::mna::{MnaResult, mna};
 use shapeic_mna::numeric::{NumericMnaSystem, PreparedNumericMna};
-use symbolica::domains::atom::AtomField;
-use symbolica::domains::float::Complex;
-use symbolica::prelude::{Atom, AtomCore, Matrix};
 
 const TAIL_CURRENT: f64 = 20.0e-6;
 const LENGTHS: [f64; 5] = [0.4e-6, 0.8e-6, 1.6e-6, 3.2e-6, 6.4e-6];
@@ -124,7 +123,7 @@ struct DiffSweepPoint {
 struct TimingSummary {
     nmos_lut_load: Duration,
     pmos_lut_load: Duration,
-    symbolic_mna: Duration,
+    mna_build: Duration,
     electrical_mna_preparation: Duration,
     lut_sizing: Duration,
     numeric_mna: Duration,
@@ -183,7 +182,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let stage_start = Instant::now();
     let base_system = ota_mna()?;
-    let symbolic_mna = stage_start.elapsed();
+    let mna_build = stage_start.elapsed();
     let stage_start = Instant::now();
     let mut electrical_mna = PreparedNumericMna::new(&base_system, &DC_GAIN_PARAMETER_ORDER)
         .map_err(|error| {
@@ -311,7 +310,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 } else {
                     let stage_start = Instant::now();
                     let evaluation = evaluate_layout_aware(
-                        &base_system,
+                        &mut electrical_mna,
                         table,
                         &diff_point.block,
                         OperatingPoint::new(diff_point.length, 0.0, diff_point.vgs, diff_point.vds),
@@ -380,7 +379,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let timings = TimingSummary {
         nmos_lut_load,
         pmos_lut_load,
-        symbolic_mna,
+        mna_build,
         electrical_mna_preparation,
         lut_sizing,
         numeric_mna,
@@ -559,29 +558,6 @@ fn ota_mna() -> Result<MnaResult, io::Error> {
         .map_err(|error| io::Error::other(format!("could not build OTA MNA: {error:?}")))
 }
 
-fn ota_transfer_expression(
-    system: &MnaResult,
-    matrix: &Matrix<AtomField>,
-) -> Result<Atom, io::Error> {
-    let output_row = ota_output_row(system)?;
-    let output_row = u32::try_from(output_row)
-        .map_err(|_| io::Error::other("VOUT row does not fit the MNA matrix index"))?;
-    let solution = mna_solve(matrix, &system.x, &system.z)
-        .map_err(|error| io::Error::other(format!("could not solve OTA MNA: {error:?}")))?
-        .solution;
-    Ok(solution[(output_row, 0)].clone())
-}
-
-fn ota_output_row(system: &MnaResult) -> Result<usize, io::Error> {
-    let output_node = system
-        .nodes
-        .get("VOUT")
-        .ok_or_else(|| io::Error::other("OTA netlist has no VOUT node"))?;
-    output_node
-        .checked_sub(1)
-        .ok_or_else(|| io::Error::other("VOUT cannot be the ground node"))
-}
-
 enum LayoutAwareError {
     Excluded(String),
     Fatal(Box<dyn Error>),
@@ -597,7 +573,7 @@ fn evaluate_electrical_ac(
 }
 
 fn evaluate_layout_aware(
-    base_system: &MnaResult,
+    electrical_mna: &mut PreparedNumericMna,
     table: &PhysicalLookupTable,
     diff_pair: &SizedBlock,
     diff_point: OperatingPoint,
@@ -608,35 +584,23 @@ fn evaluate_layout_aware(
     let mirror_physical =
         query_physical(table, "currentmirror", current_mirror.sizing, mirror_point)?;
 
-    let mut matrix = base_system.a.clone();
+    let fatal = |error: io::Error| LayoutAwareError::Fatal(Box::new(error));
+    let parameter_values = ota_parameter_values(diff_pair, current_mirror).map_err(fatal)?;
+    let mut system = electrical_mna.instantiate(&parameter_values).map_err(|error| {
+        fatal(io::Error::other(format!(
+            "could not instantiate numerical layout-aware OTA MNA: {error}"
+        )))
+    })?;
+    stamp_physical(&mut system, &diff_physical, diff_pair_physical_connections())
+        .map_err(fatal)?;
     stamp_physical(
-        &mut matrix,
-        base_system,
-        &diff_physical,
-        diff_pair_physical_connections(),
-        1.0,
-    )
-    .map_err(|error| LayoutAwareError::Fatal(Box::new(error)))?;
-    stamp_physical(
-        &mut matrix,
-        base_system,
+        &mut system,
         &mirror_physical,
         current_mirror_physical_connections(),
-        1.0,
     )
-    .map_err(|error| LayoutAwareError::Fatal(Box::new(error)))?;
-    stamp_compact_model_devices(&mut matrix, base_system, diff_pair, current_mirror, 1.0)
-        .map_err(|error| LayoutAwareError::Fatal(Box::new(error)))?;
-    let expression = ota_transfer_expression(base_system, &matrix)
-        .map_err(|error| LayoutAwareError::Fatal(Box::new(error)))?;
-    let parameters = diff_pair
-        .parameters
-        .iter()
-        .chain(&current_mirror.parameters)
-        .cloned()
-        .collect::<Vec<_>>();
-    evaluate_ac_metrics(&expression, &parameters, 1.0, adaptive_policy(true))
-        .map_err(|error| LayoutAwareError::Fatal(Box::new(error)))
+    .map_err(fatal)?;
+    stamp_numeric_compact_model_devices(&mut system, diff_pair, current_mirror).map_err(fatal)?;
+    evaluate_numeric_ac_metrics(&system, adaptive_policy(true)).map_err(fatal)
 }
 
 fn adaptive_config(retain_samples: bool) -> AdaptiveAcConfig {
@@ -683,47 +647,6 @@ fn diff_pair_physical_connections() -> [(&'static str, &'static str); 6] {
 
 fn current_mirror_physical_connections() -> [(&'static str, &'static str); 4] {
     [("DOUT", "VOUT"), ("DREF", "N1"), ("S", "VDD"), ("B", "VDD")]
-}
-
-fn stamp_compact_model_devices(
-    matrix: &mut Matrix<AtomField>,
-    base_system: &MnaResult,
-    diff_pair: &SizedBlock,
-    current_mirror: &SizedBlock,
-    capacitance_scale: f64,
-) -> Result<(), io::Error> {
-    stamp_complete_mos_capacitance(
-        matrix,
-        base_system,
-        diff_pair.intrinsic_capacitance,
-        diff_pair.extrinsic_capacitance,
-        diff_pair_mos_connections("VINP", "VOUT"),
-        capacitance_scale,
-    )?;
-    stamp_complete_mos_capacitance(
-        matrix,
-        base_system,
-        diff_pair.intrinsic_capacitance,
-        diff_pair.extrinsic_capacitance,
-        diff_pair_mos_connections("VINN", "N1"),
-        capacitance_scale,
-    )?;
-    stamp_complete_mos_capacitance(
-        matrix,
-        base_system,
-        current_mirror.intrinsic_capacitance,
-        current_mirror.extrinsic_capacitance,
-        [("G", "N1"), ("D", "VOUT"), ("S", "VDD"), ("B", "VDD")],
-        capacitance_scale,
-    )?;
-    stamp_complete_mos_capacitance(
-        matrix,
-        base_system,
-        current_mirror.intrinsic_capacitance,
-        current_mirror.extrinsic_capacitance,
-        [("G", "N1"), ("D", "N1"), ("S", "VDD"), ("B", "VDD")],
-        capacitance_scale,
-    )
 }
 
 fn stamp_numeric_compact_model_devices(
@@ -787,47 +710,22 @@ fn query_physical(
 }
 
 fn stamp_physical<const N: usize>(
-    matrix: &mut Matrix<AtomField>,
-    system: &MnaResult,
+    system: &mut NumericMnaSystem,
     admittance: &LayoutAwareAdmittance,
     connections: [(&str, &str); N],
-    capacitance_scale: f64,
 ) -> Result<(), io::Error> {
     let connections = connections
         .into_iter()
         .map(|(port, node)| (port.to_owned(), node.to_owned()))
         .collect::<BTreeMap<_, _>>();
-    let normalized_capacitance = admittance
-        .total_capacitance()
-        .mapv(|value| value * capacitance_scale);
-    stamp_port_admittance(
-        matrix,
-        &system.nodes,
-        &admittance.ports,
-        &connections,
-        admittance.interconnect_conductance.view(),
-        normalized_capacitance.view(),
-    )
-    .map_err(|error| io::Error::other(format!("could not stamp physical primitive: {error:?}")))
-}
-
-fn stamp_complete_mos_capacitance<const N: usize>(
-    matrix: &mut Matrix<AtomField>,
-    system: &MnaResult,
-    intrinsic: MosCapacitanceMatrix,
-    extrinsic: MosExtrinsicCapacitances,
-    connections: [(&str, &str); N],
-    capacitance_scale: f64,
-) -> Result<(), io::Error> {
-    stamp_intrinsic(
-        matrix,
-        system,
-        MosCapacitanceMatrix {
-            values: combined_capacitance_matrix(intrinsic, extrinsic),
-        },
-        connections,
-        capacitance_scale,
-    )
+    system
+        .stamp_port_admittance(
+            &admittance.ports,
+            &connections,
+            admittance.interconnect_conductance.view(),
+            admittance.total_capacitance().view(),
+        )
+        .map_err(|error| io::Error::other(format!("could not stamp physical primitive: {error}")))
 }
 
 fn stamp_numeric_complete_mos_capacitance<const N: usize>(
@@ -881,38 +779,6 @@ fn add_passive_capacitance(
     matrix[negative][positive] -= capacitance;
 }
 
-fn stamp_intrinsic<const N: usize>(
-    matrix: &mut Matrix<AtomField>,
-    system: &MnaResult,
-    capacitance: MosCapacitanceMatrix,
-    connections: [(&str, &str); N],
-    capacitance_scale: f64,
-) -> Result<(), io::Error> {
-    let flat = capacitance.values.into_iter().flatten().collect::<Vec<_>>();
-    let capacitance = Array2::from_shape_vec((4, 4), flat)
-        .expect("fixed 4x4 matrix shape")
-        .mapv(|value| value * capacitance_scale);
-    let conductance = Array2::<f64>::zeros((4, 4));
-    let ports = MosCapacitanceMatrix::TERMINALS.map(str::to_owned).to_vec();
-    let connections = connections
-        .into_iter()
-        .map(|(port, node)| (port.to_owned(), node.to_owned()))
-        .collect::<BTreeMap<_, _>>();
-    stamp_port_admittance(
-        matrix,
-        &system.nodes,
-        &ports,
-        &connections,
-        conductance.view(),
-        capacitance.view(),
-    )
-    .map_err(|error| {
-        io::Error::other(format!(
-            "could not stamp intrinsic MOS capacitance: {error:?}"
-        ))
-    })
-}
-
 fn evaluate_numeric_ac_metrics(
     system: &NumericMnaSystem,
     policy: AdaptiveAcPolicy,
@@ -930,59 +796,6 @@ fn evaluate_numeric_ac_metrics(
         }
     })
     .map_err(|error| io::Error::other(format!("adaptive numeric AC analysis failed: {error}")))
-}
-
-fn evaluate_ac_metrics(
-    expression: &Atom,
-    parameters: &[(String, f64)],
-    s_normalization: f64,
-    policy: AdaptiveAcPolicy,
-) -> Result<AdaptiveAcOutcome, io::Error> {
-    let symbols = expression
-        .get_all_symbols(false)
-        .into_iter()
-        .map(Atom::from)
-        .collect::<Vec<_>>();
-    let evaluator = expression
-        .evaluator(&symbols)
-        .build()
-        .map_err(|error| io::Error::other(format!("could not build AC evaluator: {error}")))?;
-    let mut evaluator = evaluator
-        .map_coeff(&|coefficient| Complex::new(coefficient.re.to_f64(), coefficient.im.to_f64()));
-    let parameter_map = parameters.iter().cloned().collect::<BTreeMap<_, _>>();
-    let mut evaluate = |frequency_hz: f64| -> Result<Complex<f64>, io::Error> {
-        let values = ac_evaluator_inputs(&symbols, &parameter_map, frequency_hz, s_normalization)?;
-        Ok(evaluator.evaluate_single(&values))
-    };
-
-    analyze_adaptive_ac(adaptive_config(false), policy, |frequency| {
-        let response = evaluate(frequency)?;
-        Ok::<_, io::Error>(Complex64::new(-response.re, -response.im))
-    })
-    .map_err(|error| io::Error::other(format!("adaptive symbolic AC analysis failed: {error}")))
-}
-
-fn ac_evaluator_inputs(
-    symbols: &[Atom],
-    parameter_map: &BTreeMap<String, f64>,
-    frequency_hz: f64,
-    s_normalization: f64,
-) -> Result<Vec<Complex<f64>>, io::Error> {
-    symbols
-        .iter()
-        .map(|symbol| {
-            let name = symbol.to_string();
-            if name == "s" {
-                Ok(laplace_frequency(frequency_hz, s_normalization))
-            } else {
-                parameter_map
-                    .get(&name)
-                    .copied()
-                    .map(|value| Complex::new(value, 0.0))
-                    .ok_or_else(|| io::Error::other(format!("no value for MNA parameter '{name}'")))
-            }
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -1029,13 +842,6 @@ fn ac_metrics_from_responses(
 #[cfg(test)]
 fn loop_response(amplifier_response: Complex<f64>) -> Complex<f64> {
     -amplifier_response
-}
-
-fn laplace_frequency(frequency_hz: f64, normalization: f64) -> Complex<f64> {
-    Complex::new(
-        0.0,
-        2.0 * std::f64::consts::PI * frequency_hz / normalization,
-    )
 }
 
 #[cfg(test)]
@@ -1615,7 +1421,7 @@ fn print_timing_table(timings: &TimingSummary) {
     for (stage, duration) in [
         ("NMOS LUT load", timings.nmos_lut_load),
         ("PMOS LUT load", timings.pmos_lut_load),
-        ("Symbolic MNA build", timings.symbolic_mna),
+        ("MNA build", timings.mna_build),
         (
             "Electrical MNA preparation",
             timings.electrical_mna_preparation,
@@ -1690,7 +1496,7 @@ mod tests {
     };
     use shapeic_core::analysis::AnalysisTargets;
     use shapeic_lut::{MosCapacitanceMatrix, MosExtrinsicCapacitances};
-    use symbolica::domains::float::Complex;
+    use num_complex::Complex;
 
     #[test]
     fn linspace_handles_empty_single_and_regular_ranges() {

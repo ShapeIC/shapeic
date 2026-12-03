@@ -1082,7 +1082,6 @@ dependencies = [
  "shapeic-layout",
  "shapeic-lut",
  "shapeic-mna",
- "symbolica",
  "zip",
 ]
 

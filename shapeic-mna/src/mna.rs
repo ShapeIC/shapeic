@@ -1,16 +1,17 @@
 //! Modified nodal analysis construction, solution, and physical-model stamping.
 //!
 //! This module provides the high-level MNA interface used by ShapeIC.
-//! It converts SPICE netlists into symbolic MNA systems, solves assembled
-//! systems, maps symbolic voltage variables back to circuit node names,
-//! and stamps physical multiport admittance models into existing MNA matrices.
+//! It converts SPICE netlists into parameterized MNA systems, maps voltage
+//! variables back to circuit node names, and stamps physical multiport
+//! admittance models into existing MNA matrices. With the optional `symbolic`
+//! feature, [`mna_solve`] also returns the closed-form solution through
+//! Symbolica.
 use ndarray::ArrayView2;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
-use symbolica::domains::atom::AtomField;
-use symbolica::prelude::{Matrix, parse};
 
+use crate::expr::{Expr, ExprMatrix};
 use crate::spice2cir::{NodeMap, SpiceError, spice2cir, spice2cir_text};
 use crate::symmna::{SmnaError, Vector, smna};
 
@@ -29,14 +30,14 @@ pub struct MnaResult {
     /// Human-readable report describing the generated MNA system.
     pub report: String,
 
-    /// Symbolic MNA system matrix.
-    pub a: Matrix<AtomField>,
+    /// MNA system matrix with polynomial entries.
+    pub a: ExprMatrix,
 
     /// Ordered vector of MNA unknowns.
     pub x: Vector,
 
     /// Right-hand-side excitation vector.
-    pub z: Matrix<AtomField>,
+    pub z: ExprMatrix,
 
     /// Mapping between original SPICE node names and numeric node identifiers.
     pub nodes: NodeMap,
@@ -108,14 +109,15 @@ pub struct NodeVariable {
     pub node_number: usize,
 }
 
-/// Solution of an assembled MNA system.
+/// Closed-form solution of an assembled MNA system.
+#[cfg(feature = "symbolic")]
 #[derive(Debug)]
 pub struct MnaSolveResult {
     /// Ordered MNA variables corresponding to the solution entries.
     pub variables: Vector,
 
     /// Symbolic solution vector.
-    pub solution: Matrix<AtomField>,
+    pub solution: symbolica::prelude::Matrix<symbolica::domains::atom::AtomField>,
 }
 
 /// Errors that may occur while building, modifying, or solving an MNA system.
@@ -239,7 +241,9 @@ fn mna_from_cir(content: &str, nodes: NodeMap) -> Result<MnaResult, MnaError> {
 /// A x = z
 /// ```
 ///
-/// using Symbolica's symbolic linear solver.
+/// in closed form using Symbolica's symbolic linear solver. Requires the
+/// `symbolic` feature, and without a Symbolica license key it runs in
+/// Symbolica's restricted single-core mode.
 ///
 /// # Errors
 ///
@@ -247,11 +251,8 @@ fn mna_from_cir(content: &str, nodes: NodeMap) -> Result<MnaResult, MnaError> {
 /// is not a column vector, or if their row counts differ.
 ///
 /// Returns [`MnaError::SolveFailed`] if the symbolic system cannot be solved.
-pub fn mna_solve(
-    a: &Matrix<AtomField>,
-    x: &Vector,
-    z: &Matrix<AtomField>,
-) -> Result<MnaSolveResult, MnaError> {
+#[cfg(feature = "symbolic")]
+pub fn mna_solve(a: &ExprMatrix, x: &Vector, z: &ExprMatrix) -> Result<MnaSolveResult, MnaError> {
     let rows = a.nrows();
     let cols = a.ncols();
 
@@ -267,14 +268,13 @@ pub fn mna_solve(
         });
     }
 
-    // A y z deben tener el mismo número de filas.
     if z.nrows() != rows {
         return Err(MnaError::DimensionMismatch {
             message: format!("A has {rows} rows, but z has {} rows", z.nrows()),
         });
     }
 
-    let solution = a.solve(z).map_err(|error| MnaError::SolveFailed {
+    let solution = to_symbolica(a).solve(&to_symbolica(z)).map_err(|error| MnaError::SolveFailed {
         message: error.to_string(),
     })?;
 
@@ -282,6 +282,26 @@ pub fn mna_solve(
         variables: x.clone(),
         solution,
     })
+}
+
+#[cfg(feature = "symbolic")]
+fn to_symbolica(
+    matrix: &ExprMatrix,
+) -> symbolica::prelude::Matrix<symbolica::domains::atom::AtomField> {
+    use symbolica::domains::atom::AtomField;
+    use symbolica::prelude::{Matrix, parse};
+
+    let rows = u32::try_from(matrix.nrows()).expect("MNA row count must fit Symbolica indices");
+    let columns =
+        u32::try_from(matrix.ncols()).expect("MNA column count must fit Symbolica indices");
+    let mut converted = Matrix::new(rows, columns, AtomField::new());
+    for row in 0..rows {
+        for column in 0..columns {
+            let entry = &matrix[(row as usize, column as usize)];
+            converted[(row, column)] = parse!(entry.to_string().as_str());
+        }
+    }
+    converted
 }
 
 /// Stamps a physical multiport admittance model into an existing MNA matrix.
@@ -309,7 +329,7 @@ pub fn mna_solve(
 /// Returns [`MnaError::MissingNode`] if a circuit node referenced by
 /// `connections` is not present in the [`NodeMap`].
 pub fn stamp_port_admittance(
-    a: &mut Matrix<AtomField>,
+    a: &mut ExprMatrix,
     nodes: &NodeMap,
     port_order: &[String],
     connections: &BTreeMap<String, String>,
@@ -340,17 +360,9 @@ pub fn stamp_port_admittance(
             .ok_or_else(|| MnaError::MissingNode {
                 node: node_name.clone(),
             })?;
-        matrix_indices.push(if node_number == 0 {
-            None
-        } else {
-            Some(
-                u32::try_from(node_number - 1).map_err(|_| MnaError::InvalidPortAdmittance {
-                    message: format!("node number for '{node_name}' does not fit the MNA index"),
-                })?,
-            )
-        });
+        matrix_indices.push(node_number.checked_sub(1));
     }
-    let s = parse!("s");
+    let s = Expr::symbol("s");
     for row in 0..port_count {
         let Some(mna_row) = matrix_indices[row] else {
             continue;
@@ -369,9 +381,7 @@ pub fn stamp_port_admittance(
             if g == 0.0 && c == 0.0 {
                 continue;
             }
-            let g_atom = parse!(format!("{g:.17e}").as_str());
-            let c_atom = parse!(format!("{c:.17e}").as_str());
-            a[(mna_row, mna_column)] += g_atom + &s * c_atom;
+            a[(mna_row, mna_column)] += Expr::num(g) + &s * &Expr::num(c);
         }
     }
     Ok(())
@@ -383,7 +393,7 @@ fn stamps_a_complete_port_admittance_with_ground_reduction() {
 
     use ndarray::array;
 
-    let mut a = Matrix::new(1, 1, AtomField::new());
+    let mut a = ExprMatrix::new(1, 1);
     let nodes = NodeMap::from_map(HashMap::from([
         ("P".to_owned(), 1),
         ("VSS".to_owned(), 0),
@@ -406,11 +416,7 @@ fn stamps_a_complete_port_admittance_with_ground_reduction() {
     )
     .expect("port model should stamp");
 
-    let expected_g = parse!(format!("{:.17e}", 2.0_f64).as_str());
-    let expected_c = parse!(format!("{:.17e}", 3.0_f64).as_str());
-    let s = parse!("s");
-
-    let expected = expected_g + &s * expected_c;
+    let expected = Expr::parse("2 + 3*s").unwrap();
 
     assert_eq!(a[(0, 0)], expected);
 }

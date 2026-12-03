@@ -1,9 +1,9 @@
 //! Numerical evaluation and AC solution of prepared MNA systems.
 //!
 //! This module converts a symbolic MNA system affine in the Laplace variable
-//! into a reusable numerical evaluator. Symbolic circuit parameters are
-//! compiled once with Symbolica and can then be evaluated repeatedly for
-//! different parameter values.
+//! into a reusable numerical evaluator. Parameterized matrix entries are
+//! compiled once and can then be evaluated repeatedly for different parameter
+//! values.
 //!
 //! The instantiated numerical system is represented as
 //!
@@ -21,8 +21,8 @@ use std::fmt;
 use nalgebra::{DMatrix, DVector};
 use ndarray::ArrayView2;
 use num_complex::Complex64;
-use symbolica::prelude::{Atom, AtomCore, EvaluationError, ExpressionEvaluator};
 
+use crate::expr::{CompiledExpr, Expr};
 use crate::mna::MnaResult;
 use crate::spice2cir::NodeMap;
 
@@ -38,7 +38,7 @@ use crate::spice2cir::NodeMap;
 #[derive(Clone, Debug)]
 pub struct PreparedNumericMna {
     parameter_names: Vec<String>,
-    evaluator: ExpressionEvaluator<f64>,
+    expressions: Vec<CompiledExpr>,
     outputs: Vec<f64>,
     rows: usize,
     matrix_len: usize,
@@ -120,14 +120,6 @@ pub enum NumericMnaError {
         /// Invalid parameter value.
         value: f64,
     },
-    /// The prepared MNA contains coefficients that cannot be represented as
-    /// real numbers.
-    NonRealCoefficients,
-    /// Symbolica failed while compiling or evaluating the symbolic expressions.
-    Evaluation(
-        /// Underlying Symbolica evaluation error.
-        EvaluationError,
-    ),
     /// Evaluation of the prepared MNA produced a non-finite coefficient.
     NonFiniteBaseCoefficient,
     /// A numerical multiport admittance model is malformed.
@@ -186,11 +178,6 @@ pub enum NumericMnaError {
 /// Returns [`NumericMnaError::ParameterMismatch`] if `parameter_order` does not
 /// contain exactly the symbolic parameters found in the system.
 ///
-/// Returns [`NumericMnaError::NonRealCoefficients`] if the compiled expressions
-/// contain non-real coefficients.
-///
-/// Returns [`NumericMnaError::Evaluation`] if Symbolica cannot compile the
-/// expressions.
 impl PreparedNumericMna {
     /// Compile a symbolic MNA affine in `s` using an exact parameter order.
     pub fn new(system: &MnaResult, parameter_order: &[&str]) -> Result<Self, NumericMnaError> {
@@ -206,17 +193,12 @@ impl PreparedNumericMna {
         }
 
         let matrix_len = rows * columns;
-        let s = Atom::var(symbolica::symbol!("s"));
         let mut base_expressions = Vec::with_capacity(matrix_len);
         let mut capacitance_expressions = Vec::with_capacity(matrix_len);
         for row in 0..rows {
-            let matrix_row =
-                u32::try_from(row).expect("MNA row count must fit Symbolica matrix indices");
             for column in 0..columns {
-                let matrix_column = u32::try_from(column)
-                    .expect("MNA column count must fit Symbolica matrix indices");
-                let expression = system.a[(matrix_row, matrix_column)].clone();
-                let (base, capacitance) = split_affine_in_s(&expression, &s).ok_or_else(|| {
+                let expression = &system.a[(row, column)];
+                let (base, capacitance) = split_affine_in_s(expression).ok_or_else(|| {
                     NumericMnaError::NonAffineFrequencyDependence {
                         row,
                         column,
@@ -230,16 +212,14 @@ impl PreparedNumericMna {
 
         let mut rhs_expressions = Vec::with_capacity(rows);
         for row in 0..rows {
-            let matrix_row =
-                u32::try_from(row).expect("MNA row count must fit Symbolica matrix indices");
-            let expression = system.z[(matrix_row, 0)].clone();
-            if contains_laplace_variable(&expression) {
+            let expression = &system.z[(row, 0)];
+            if expression.contains_symbol(LAPLACE_VARIABLE) {
                 return Err(NumericMnaError::FrequencyDependentRhs {
                     row,
                     expression: expression.to_string(),
                 });
             }
-            rhs_expressions.push(expression);
+            rhs_expressions.push(expression.clone());
         }
 
         let expressions = base_expressions
@@ -248,44 +228,33 @@ impl PreparedNumericMna {
             .chain(rhs_expressions)
             .collect::<Vec<_>>();
 
-        let mut symbols_by_name = BTreeMap::new();
-        for expression in &expressions {
-            for symbol in expression.get_all_symbols(false) {
-                let symbol = Atom::from(symbol);
-                symbols_by_name.entry(symbol.to_string()).or_insert(symbol);
-            }
-        }
-        let expected = symbols_by_name.keys().cloned().collect::<Vec<_>>();
+        let expected_set = expressions
+            .iter()
+            .flat_map(Expr::symbols)
+            .collect::<BTreeSet<_>>();
+        let expected = expected_set.iter().cloned().collect::<Vec<_>>();
         let actual = parameter_order
             .iter()
             .map(|parameter| (*parameter).to_owned())
             .collect::<Vec<_>>();
-        let expected_set = expected.iter().cloned().collect::<BTreeSet<_>>();
         let actual_set = actual.iter().cloned().collect::<BTreeSet<_>>();
         if actual.len() != actual_set.len() || actual_set != expected_set {
             return Err(NumericMnaError::ParameterMismatch { expected, actual });
         }
 
-        let symbols = parameter_order
+        let compiled = expressions
             .iter()
-            .map(|parameter| {
-                symbols_by_name
-                    .remove(*parameter)
-                    .expect("validated parameter must have a matching symbol")
+            .map(|expression| {
+                expression
+                    .compile(parameter_order)
+                    .expect("validated parameters must cover every symbol")
             })
             .collect::<Vec<_>>();
-        let evaluator = Atom::evaluator_multiple(&expressions, &symbols)
-            .build()
-            .map_err(NumericMnaError::Evaluation)?;
-        if !evaluator.is_real() {
-            return Err(NumericMnaError::NonRealCoefficients);
-        }
-        let evaluator = evaluator.map_coeff(&|coefficient| coefficient.re.to_f64());
 
         Ok(Self {
             parameter_names: actual,
-            evaluator,
-            outputs: vec![0.0; expressions.len()],
+            outputs: vec![0.0; compiled.len()],
+            expressions: compiled,
             rows,
             matrix_len,
             nodes: system.nodes.clone(),
@@ -315,9 +284,6 @@ impl PreparedNumericMna {
     /// Returns [`NumericMnaError::NonFiniteParameter`] if any parameter is NaN or
     /// infinite.
     ///
-    /// Returns [`NumericMnaError::Evaluation`] if the compiled symbolic expressions
-    /// cannot be evaluated.
-    ///
     /// Returns [`NumericMnaError::NonFiniteBaseCoefficient`] if evaluation produces
     /// a NaN or infinite matrix coefficient.
     pub fn instantiate(
@@ -339,9 +305,9 @@ impl PreparedNumericMna {
             return Err(NumericMnaError::NonFiniteParameter { index, value });
         }
 
-        self.evaluator
-            .try_evaluate(parameter_values, &mut self.outputs)
-            .map_err(NumericMnaError::Evaluation)?;
+        for (output, expression) in self.outputs.iter_mut().zip(&self.expressions) {
+            *output = expression.evaluate(parameter_values);
+        }
         if self.outputs.iter().any(|value| !value.is_finite()) {
             return Err(NumericMnaError::NonFiniteBaseCoefficient);
         }
@@ -359,32 +325,22 @@ impl PreparedNumericMna {
     }
 }
 
-fn split_affine_in_s(expression: &Atom, s: &Atom) -> Option<(Atom, Atom)> {
-    let mut base = Atom::num(0);
-    let mut capacitance = Atom::num(0);
-    let one = Atom::num(1);
+const LAPLACE_VARIABLE: &str = "s";
 
-    for (power, coefficient) in expression.coefficient_list::<i16>(std::slice::from_ref(s)) {
-        if contains_laplace_variable(&coefficient) {
-            return None;
-        }
-        if power == one {
-            base += coefficient;
-        } else if power == *s {
-            capacitance += coefficient;
-        } else {
-            return None;
+/// Splits `expression` into `(base, capacitance)` with
+/// `expression = base + s * capacitance`, or returns `None` if it is not
+/// affine in `s`.
+fn split_affine_in_s(expression: &Expr) -> Option<(Expr, Expr)> {
+    let mut base = Expr::zero();
+    let mut capacitance = Expr::zero();
+    for (power, coefficient) in expression.coefficients_of(LAPLACE_VARIABLE) {
+        match power {
+            0 => base = coefficient,
+            1 => capacitance = coefficient,
+            _ => return None,
         }
     }
-
     Some((base, capacitance))
-}
-
-fn contains_laplace_variable(expression: &Atom) -> bool {
-    expression
-        .get_all_symbols(false)
-        .into_iter()
-        .any(|symbol| Atom::from(symbol).to_string() == "s")
 }
 
 impl NumericMnaSystem {
@@ -685,10 +641,6 @@ impl fmt::Display for NumericMnaError {
             Self::NonFiniteParameter { index, value } => {
                 write!(formatter, "parameter {index} is not finite: {value}")
             }
-            Self::NonRealCoefficients => {
-                formatter.write_str("prepared MNA contains non-real coefficients")
-            }
-            Self::Evaluation(error) => write!(formatter, "could not evaluate prepared MNA: {error}"),
             Self::NonFiniteBaseCoefficient => {
                 formatter.write_str("prepared MNA evaluation produced a non-finite coefficient")
             }
@@ -711,14 +663,7 @@ impl fmt::Display for NumericMnaError {
     }
 }
 
-impl Error for NumericMnaError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Evaluation(error) => Some(error),
-            _ => None,
-        }
-    }
-}
+impl Error for NumericMnaError {}
 
 #[cfg(test)]
 mod tests {
@@ -727,24 +672,27 @@ mod tests {
     use nalgebra::{DMatrix, DVector};
     use ndarray::array;
     use num_complex::Complex64;
-    use symbolica::domains::atom::AtomField;
-    use symbolica::prelude::{Matrix, parse};
+    use crate::expr::{Expr, ExprMatrix};
+
+    fn parse(source: &str) -> Expr {
+        Expr::parse(source).unwrap()
+    }
 
     use super::{NumericMnaError, NumericMnaSystem, PreparedNumericMna};
     use crate::mna::MnaResult;
     use crate::spice2cir::NodeMap;
 
     fn rc_low_pass() -> MnaResult {
-        let mut a = Matrix::new(3, 3, AtomField::new());
-        a[(0, 0)] = parse!("1/r");
-        a[(0, 1)] = parse!("-1/r");
-        a[(0, 2)] = parse!("1");
-        a[(1, 0)] = parse!("-1/r");
-        a[(1, 1)] = parse!("1/r");
-        a[(2, 0)] = parse!("1");
+        let mut a = ExprMatrix::new(3, 3);
+        a[(0, 0)] = parse("1/r");
+        a[(0, 1)] = parse("-1/r");
+        a[(0, 2)] = parse("1");
+        a[(1, 0)] = parse("-1/r");
+        a[(1, 1)] = parse("1/r");
+        a[(2, 0)] = parse("1");
 
-        let mut z = Matrix::new(3, 1, AtomField::new());
-        z[(2, 0)] = parse!("1");
+        let mut z = ExprMatrix::new(3, 1);
+        z[(2, 0)] = parse("1");
         MnaResult {
             report: String::new(),
             a,
@@ -760,7 +708,7 @@ mod tests {
 
     fn rc_low_pass_with_netlist_capacitance() -> MnaResult {
         let mut system = rc_low_pass();
-        system.a[(1, 1)] += parse!("s*c");
+        system.a[(1, 1)] += parse("s*c");
         system
     }
 
@@ -842,7 +790,7 @@ mod tests {
     #[test]
     fn solves_a_node_transfer_independently_of_input_amplitude() {
         let mut symbolic = rc_low_pass_with_netlist_capacitance();
-        symbolic.z[(2, 0)] = parse!("2");
+        symbolic.z[(2, 0)] = parse("2");
         let mut prepared = PreparedNumericMna::new(&symbolic, &["r", "c"]).unwrap();
         let resistance = 1.0e3;
         let capacitance = 1.0e-9;
@@ -906,7 +854,7 @@ mod tests {
     #[test]
     fn rejects_non_affine_frequency_dependence_and_frequency_dependent_rhs() {
         let mut quadratic = rc_low_pass();
-        quadratic.a[(1, 1)] += parse!("s^2*c");
+        quadratic.a[(1, 1)] += parse("s^2*c");
         assert!(matches!(
             PreparedNumericMna::new(&quadratic, &["r", "c"]),
             Err(NumericMnaError::NonAffineFrequencyDependence {
@@ -917,28 +865,19 @@ mod tests {
         ));
 
         let mut reciprocal = rc_low_pass();
-        reciprocal.a[(1, 1)] += parse!("1/s");
+        reciprocal.a[(1, 1)] += parse("1/s");
         assert!(matches!(
             PreparedNumericMna::new(&reciprocal, &["r"]),
             Err(NumericMnaError::NonAffineFrequencyDependence { .. })
         ));
 
-        let mut rational = rc_low_pass();
-        rational.a[(1, 1)] += parse!("1/(1+s)");
-        assert!(matches!(
-            PreparedNumericMna::new(&rational, &["r"]),
-            Err(NumericMnaError::NonAffineFrequencyDependence { .. })
-        ));
-
-        let mut hidden = rc_low_pass();
-        hidden.a[(1, 1)] += parse!("f(s)");
-        assert!(matches!(
-            PreparedNumericMna::new(&hidden, &["r"]),
-            Err(NumericMnaError::NonAffineFrequencyDependence { .. })
-        ));
+        // Rational and opaque dependencies on `s` cannot even be represented
+        // as matrix entries, so they are rejected while parsing.
+        assert!(Expr::parse("1/(1+s)").is_err());
+        assert!(Expr::parse("f(s)").is_err());
 
         let mut frequency_dependent_rhs = rc_low_pass();
-        frequency_dependent_rhs.z[(0, 0)] = parse!("s");
+        frequency_dependent_rhs.z[(0, 0)] = parse("s");
         assert!(matches!(
             PreparedNumericMna::new(&frequency_dependent_rhs, &["r"]),
             Err(NumericMnaError::FrequencyDependentRhs { row: 0, .. })

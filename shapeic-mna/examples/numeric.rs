@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use shapeic_mna::mna::{mna, mna_solve};
+use shapeic_mna::mna::mna;
 use shapeic_mna::numeric::{PreparedNumericMna};
 
 fn main() {let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -13,14 +13,8 @@ fn main() {let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
         "r_divider"
     ).unwrap();
 
-    let solution = mna_solve(
-        &system.a,
-        &system.x,
-        &system.z
-    ).unwrap();
-
     println!("{:?}", system.x);
-    println!("{}", solution.solution);
+    println!("{}", system.a);
     println!("{:?}", system.nodes);
 
     let mut electrical_mna = PreparedNumericMna::new(

@@ -11,4 +11,17 @@ repository.workspace = true
 nalgebra = { version = "0.34", default-features = false, features = ["std"] }
 ndarray = "0.17"
 num-complex = "0.4"
-symbolica = "2.1"
+symbolica = { version = "2.1", optional = true }
+
+[features]
+# Closed-form symbolic solutions (`mna::mna_solve`) through Symbolica.
+# Without a Symbolica license key it runs in restricted single-core mode.
+symbolic = ["dep:symbolica"]
+
+[[example]]
+name = "mna_simple"
+required-features = ["symbolic"]
+
+[[example]]
+name = "mna_ota_4t"
+required-features = ["symbolic"]
