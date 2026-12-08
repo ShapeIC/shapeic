@@ -330,7 +330,65 @@ def _load_cellkit_config(
         ),
     )
     _validate(config)
+    _validate_geometry_limits(config)
     return config
+
+
+def _validate_geometry_limits(config: GenerationConfig) -> None:
+    """Reject sweep points that the CellKit PCells cannot build.
+
+    Every physical LUT grid point is a real PCell, so a value outside the
+    primitive's ``geometry.json`` limits would abort the run when it is
+    reached. Checking all axes up front reports every violation at once,
+    before any extraction starts.
+    """
+    violations = []
+    for primitive in config.primitives:
+        layout = config.primitive_layout(primitive)
+        limits = getattr(layout, "geometry_limits", None)
+        if limits is None:
+            continue
+        sweep = config.sweep_for(primitive)
+        axes = [("sweep.nf", sweep.finger_counts)]
+        if config.device_correction is not None:
+            axes.append(
+                (
+                    "device_capacitance_correction.nf",
+                    config.device_correction.finger_counts_for(primitive),
+                )
+            )
+        catalog_name = config.catalog_name(primitive)
+        for axis_name, values in axes:
+            counts = [int(value) for value in values]
+            if limits.required_nf is not None:
+                bad = [nf for nf in counts if nf != limits.required_nf]
+                if bad:
+                    violations.append(
+                        f"{primitive} ({catalog_name}) {axis_name}: {bad} "
+                        f"(requires nf={limits.required_nf})"
+                    )
+            if limits.nf_multiple_of is not None:
+                bad = [nf for nf in counts if nf % limits.nf_multiple_of]
+                if bad:
+                    violations.append(
+                        f"{primitive} ({catalog_name}) {axis_name}: {bad} "
+                        f"(requires nf to be a multiple of {limits.nf_multiple_of})"
+                    )
+        if limits.max_finger_width_m is not None:
+            bad = [
+                float(width) * 1.0e6
+                for width in sweep.finger_widths
+                if width > limits.max_finger_width_m * (1.0 + 1.0e-12)
+            ]
+            if bad:
+                violations.append(
+                    f"{primitive} ({catalog_name}) sweep.finger_width [um]: {bad} "
+                    f"(requires <= {limits.max_finger_width_m * 1.0e6:g} um)"
+                )
+    if violations:
+        raise ValueError(
+            "sweep violates CellKit geometry limits:\n  " + "\n  ".join(violations)
+        )
 
 
 def _table(raw: dict[str, Any], name: str) -> dict[str, Any]:

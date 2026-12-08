@@ -18,7 +18,7 @@ path = "../generated/ihp_sg13g2_ota_physical_cellkit_magic_smoke.npz"
 # Exercise the minimum and maximum finger counts with real Magic extraction.
 length = [0.4]
 finger_width = [0.15]
-nf = [1, 50]
+nf = [2, 50]
 
 [sweep.primitives.simplediffpair]
 nf = [4]
@@ -31,7 +31,7 @@ keep_work = true
 
 [device_capacitance_correction]
 backend = "ngspice"
-nf = [1, 50]
+nf = [2, 50]
 binary = "ngspice"
 temperature_c = 27.0
 workers = 4

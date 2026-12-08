@@ -18,7 +18,8 @@ path = "../generated/ihp_sg13g2_ota_physical_cellkit_v2.npz"
 # Values are expressed in micrometers. The archive stores SI units.
 length = [0.4, 0.8, 1.6, 3.2, 6.4]
 finger_width = [0.15, 0.5, 1.0, 2.0, 4.0, 6.0, 8.0, 10.0]
-nf = [1, 2, 4, 8, 10, 12, 16, 20, 25, 30, 40, 50]
+# simplecurrentmirror requires nf to be a multiple of 2 (CellKit geometry.json).
+nf = [2, 4, 8, 10, 12, 16, 20, 30, 40, 50]
 
 [sweep.primitives.simplediffpair]
 nf = [4]
@@ -31,7 +32,7 @@ keep_work = false
 
 [device_capacitance_correction]
 backend = "ngspice"
-nf = [1, 2, 10, 20, 50]
+nf = [2, 10, 20, 50]
 binary = "ngspice"
 temperature_c = 27.0
 workers = 4

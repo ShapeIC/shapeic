@@ -363,20 +363,21 @@ X1 VDD IN VSS VSS nmos
                 script.index("tech load selected"), script.index(f"gds read {gds}")
             )
 
-    def test_cellkit_config_resolves_selected_pdk_and_manifest_ports(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            installed = root / "pdks/ihp-sg13g2"
-            rcfile = installed / "libs.tech/magic/ihp-sg13g2.magicrc"
-            rcfile.parent.mkdir(parents=True)
-            rcfile.write_text("", encoding="ascii")
-            model_library = installed / "models.lib"
-            model_library.write_text("* models\n", encoding="ascii")
-            nmos = root / "nmos.toml"
-            pmos = root / "pmos.toml"
-            for path, model in ((nmos, "nmos_model"), (pmos, "pmos_model")):
-                path.write_text(
-                    f'''[pdk]
+    def _write_ihp_cellkit_config(
+        self, root: Path, mirror_nf: str = "[2]", correction_nf: str = "[2]"
+    ) -> tuple[Path, Path, Path]:
+        """Write a synthetic-backend IHP config backed by the real CellKit."""
+        installed = root / "pdks/ihp-sg13g2"
+        rcfile = installed / "libs.tech/magic/ihp-sg13g2.magicrc"
+        rcfile.parent.mkdir(parents=True)
+        rcfile.write_text("", encoding="ascii")
+        model_library = installed / "models.lib"
+        model_library.write_text("* models\n", encoding="ascii")
+        nmos = root / "nmos.toml"
+        pmos = root / "pmos.toml"
+        for path, model in ((nmos, "nmos_model"), (pmos, "pmos_model")):
+            path.write_text(
+                f'''[pdk]
 name = "ihp-sg13g2"
 revision = "fixture-revision"
 corner = "tt"
@@ -397,11 +398,11 @@ finger_parameter = "nf"
 width_convention = "total"
 geometry_unit_m = 1.0
 ''',
-                    encoding="ascii",
-                )
-            config_path = root / "physical.toml"
-            config_path.write_text(
-                f'''primitives = ["simplediffpair", "currentmirror"]
+                encoding="ascii",
+            )
+        config_path = root / "physical.toml"
+        config_path.write_text(
+            f'''primitives = ["simplediffpair", "currentmirror"]
 
 [cellkit]
 root = "{CELLKIT_ROOT}"
@@ -422,14 +423,14 @@ path = "{root / 'physical.npz'}"
 [sweep]
 length = [0.4]
 finger_width = [1.0]
-nf = [1]
+nf = {mirror_nf}
 
 [sweep.primitives.simplediffpair]
 nf = [4]
 
 [device_capacitance_correction]
 backend = "synthetic"
-nf = [1]
+nf = {correction_nf}
 
 [device_capacitance_correction.simplediffpair]
 nf = [4]
@@ -442,8 +443,14 @@ vbs = [0.0]
 vgs = [-0.5]
 vds = [-0.5]
 ''',
-                encoding="ascii",
-            )
+            encoding="ascii",
+        )
+        return config_path, nmos, rcfile
+
+    def test_cellkit_config_resolves_selected_pdk_and_manifest_ports(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config_path, nmos, rcfile = self._write_ihp_cellkit_config(root)
             with (
                 patch.dict(
                     os.environ,
@@ -486,6 +493,27 @@ vds = [-0.5]
                 config.electrical_models.nmos.digest,
             )
             self.assertNotIn("library_section", correction_manifest)
+
+    def test_cellkit_config_rejects_sweeps_outside_geometry_limits(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config_path, _, _ = self._write_ihp_cellkit_config(
+                root, mirror_nf="[1, 2, 25]", correction_nf="[1, 2]"
+            )
+            with patch.dict(
+                os.environ,
+                {"PDK_ROOT": str(root / "pdks"), "PDK": "ihp-sg13g2"},
+            ):
+                with self.assertRaises(ValueError) as raised:
+                    load_config(config_path)
+            message = str(raised.exception)
+            self.assertIn("geometry limits", message)
+            self.assertIn("currentmirror (simplecurrentmirror) sweep.nf: [1, 25]", message)
+            self.assertIn(
+                "currentmirror (simplecurrentmirror) device_capacitance_correction.nf: [1]",
+                message,
+            )
+            self.assertNotIn("simplediffpair (", message)
 
     def test_cellkit_config_does_not_install_a_missing_pdk(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -933,7 +961,7 @@ vds = [0.5]
                     )
                     if primitive == "simplediffpair"
                     else (
-                        ("minimum", 0.4e-6, 0.15e-6, 1),
+                        ("minimum", 0.4e-6, 0.15e-6, 2),
                         ("maximum", 0.8e-6, 10.0e-6, 20),
                     )
                 )

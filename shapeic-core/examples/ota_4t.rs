@@ -16,8 +16,10 @@ use shapeic_core::analysis::{
     AcMetric, AcMetricSet, AdaptiveAcConfig, AdaptiveAcOutcome, AdaptiveAcPolicy, AnalysisMode,
     AnalysisTargets, TargetAssessment, TargetFailure, analyze_adaptive_ac,
 };
+use shapeic_core::catalog::primitive_loader::load_primitive_catalog;
 use shapeic_layout::{LayoutAwareAdmittance, LayoutAwarePoint, LayoutError, PhysicalLookupTable};
 use shapeic_lut::{
+    CurrentSizingLimits,
     Axis, DeviceLut, Expr, LookupTable, LutError, MosCapacitanceMatrix, MosExtrinsicCapacitances,
     OperatingPoint,
 };
@@ -203,17 +205,30 @@ fn main() -> Result<(), Box<dyn Error>> {
         .map(|source_voltage| normalize_voltage(VOUT_DC - source_voltage))
         .collect::<Vec<_>>();
 
+    // With a physical LUT every candidate must be a buildable PCell, so the
+    // sizing follows the CellKit geometry limits from the start (as the
+    // library does for layout-aware macros).
+    let (diff_pair_limits, mirror_limits) = match &physical_table {
+        Some(table) => cellkit_geometry_limits(table)?,
+        None => (None, None),
+    };
+    let mut infeasible_sizings = 0usize;
     let stage_start = Instant::now();
     let mut diff_pairs = Vec::with_capacity(lengths.len() * source_voltages.len());
     for &length in &lengths {
         for (index, &source_voltage) in source_voltages.iter().enumerate() {
             let vgs = gate_source_voltages[index];
             let vds = drain_source_voltages[index];
-            let block = simple_diff_pair(
+            let Some(block) = simple_diff_pair(
                 nmos,
                 &OperatingPoint::new(length, 0.0, vgs, vds),
                 branch_current,
-            )?;
+                diff_pair_limits,
+            )?
+            else {
+                infeasible_sizings += 1;
+                continue;
+            };
             diff_pairs.push(DiffSweepPoint {
                 length,
                 source_voltage,
@@ -223,19 +238,27 @@ fn main() -> Result<(), Box<dyn Error>> {
             });
         }
     }
-    let current_mirrors = lengths
-        .iter()
-        .copied()
-        .map(|length| {
-            current_mirror(
-                pmos,
-                &OperatingPoint::new(length, 0.0, VOUT_DC - VDD_DC, VOUT_DC - VDD_DC),
-                branch_current,
-            )
-            .map(|parameters| (length, parameters))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut current_mirrors = Vec::with_capacity(lengths.len());
+    for &length in &lengths {
+        match current_mirror(
+            pmos,
+            &OperatingPoint::new(length, 0.0, VOUT_DC - VDD_DC, VOUT_DC - VDD_DC),
+            branch_current,
+            mirror_limits,
+        )? {
+            Some(block) => current_mirrors.push((length, block)),
+            None => infeasible_sizings += 1,
+        }
+    }
     let lut_sizing = stage_start.elapsed();
+    if physical_table.is_some() {
+        println!(
+            "CellKit geometry limits: simplediffpair {}, simplecurrentmirror {}; \
+             {infeasible_sizings} sizing points have no buildable geometry",
+            format_limits(diff_pair_limits),
+            format_limits(mirror_limits),
+        );
+    }
     let mut results = Vec::with_capacity(diff_pairs.len() * current_mirrors.len());
 
     let mut numeric_mna = Duration::ZERO;
@@ -410,16 +433,18 @@ fn simple_diff_pair(
     model: &DeviceLut,
     point: &OperatingPoint,
     branch_current: f64,
-) -> Result<SizedBlock, LutError> {
-    let expressions = sizing_expressions();
-    let sizing = model.size_for_current(point, branch_current, &expressions)?;
+    limits: Option<CurrentSizingLimits>,
+) -> Result<Option<SizedBlock>, LutError> {
+    let Some(sizing) = size_with_limits(model, point, branch_current, limits)? else {
+        return Ok(None);
+    };
     let nf = f64::from(sizing.nf);
     let gm = sizing.values[0] * nf;
     let gds = sizing.values[1] * nf;
     let intrinsic_capacitance = capacitance_from_sizing(&sizing)?;
     let extrinsic_capacitance = extrinsic_capacitance_from_sizing(model, &sizing)?;
 
-    Ok(SizedBlock {
+    Ok(Some(SizedBlock {
         parameters: vec![
             ("g_gm_xdp".to_owned(), gm),
             ("r_gds_xdp".to_owned(), 1.0 / gds),
@@ -427,23 +452,25 @@ fn simple_diff_pair(
         sizing: sizing_summary(&sizing),
         intrinsic_capacitance,
         extrinsic_capacitance,
-    })
+    }))
 }
 
 fn current_mirror(
     model: &DeviceLut,
     point: &OperatingPoint,
     branch_current: f64,
-) -> Result<SizedBlock, LutError> {
-    let expressions = sizing_expressions();
-    let sizing = model.size_for_current(point, branch_current, &expressions)?;
+    limits: Option<CurrentSizingLimits>,
+) -> Result<Option<SizedBlock>, LutError> {
+    let Some(sizing) = size_with_limits(model, point, branch_current, limits)? else {
+        return Ok(None);
+    };
     let nf = f64::from(sizing.nf);
     let gm = sizing.values[0] * nf;
     let gds = sizing.values[1] * nf;
     let intrinsic_capacitance = capacitance_from_sizing(&sizing)?;
     let extrinsic_capacitance = extrinsic_capacitance_from_sizing(model, &sizing)?;
 
-    Ok(SizedBlock {
+    Ok(Some(SizedBlock {
         parameters: vec![
             ("g_gm_xcm".to_owned(), gm),
             ("r_gds_xcm".to_owned(), 1.0 / gds),
@@ -451,7 +478,59 @@ fn current_mirror(
         sizing: sizing_summary(&sizing),
         intrinsic_capacitance,
         extrinsic_capacitance,
-    })
+    }))
+}
+
+fn size_with_limits(
+    model: &DeviceLut,
+    point: &OperatingPoint,
+    branch_current: f64,
+    limits: Option<CurrentSizingLimits>,
+) -> Result<Option<shapeic_lut::CurrentSizingResult>, LutError> {
+    let expressions = sizing_expressions();
+    match limits {
+        Some(limits) => {
+            model.size_for_current_with_limits(point, branch_current, &expressions, limits)
+        }
+        None => model
+            .size_for_current(point, branch_current, &expressions)
+            .map(Some),
+    }
+}
+
+/// Reads the CellKit geometry limits of both OTA primitives for the PDK
+/// recorded in the physical LUT.
+fn cellkit_geometry_limits(
+    table: &PhysicalLookupTable,
+) -> Result<(Option<CurrentSizingLimits>, Option<CurrentSizingLimits>), io::Error> {
+    let primitives_dir =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../shapeic-cellkit/primitives");
+    let catalog = load_primitive_catalog(&primitives_dir)
+        .map_err(|error| io::Error::other(format!("could not load CellKit catalog: {error:?}")))?;
+    let pdk = &table.metadata().pdk;
+    let limits = |primitive: &str| {
+        catalog
+            .geometry_limits(primitive, pdk)
+            .map_err(io::Error::other)
+    };
+    Ok((limits("simplediffpair")?, limits("simplecurrentmirror")?))
+}
+
+fn format_limits(limits: Option<CurrentSizingLimits>) -> String {
+    let Some(limits) = limits else {
+        return "none".to_owned();
+    };
+    let mut parts = Vec::new();
+    if let Some(nf) = limits.required_nf {
+        parts.push(format!("nf={nf}"));
+    }
+    if let Some(multiple) = limits.nf_multiple_of {
+        parts.push(format!("nf%{multiple}=0"));
+    }
+    if let Some(width) = limits.max_finger_width_m {
+        parts.push(format!("Wf<={:.3}um", width * 1.0e6));
+    }
+    parts.join(", ")
 }
 
 fn sizing_expressions() -> Vec<Expr> {
@@ -869,7 +948,7 @@ fn ac_frequencies() -> Vec<f64> {
 
 #[cfg(test)]
 fn magnitude_db(value: Complex<f64>) -> f64 {
-    10.0 * value.norm_squared().log10()
+    10.0 * value.norm_sqr().log10()
 }
 
 #[cfg(test)]

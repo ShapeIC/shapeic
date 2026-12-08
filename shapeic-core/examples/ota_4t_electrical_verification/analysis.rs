@@ -274,7 +274,8 @@ pub fn analyze_physical(
     validate_capacitance_parameters(nmos)?;
     validate_capacitance_parameters(pmos)?;
 
-    let limits = physical_diff_pair_limits(physical)?;
+    let limits = physical_primitive_limits(physical, "simplediffpair")?;
+    let mirror_limits = physical_primitive_limits(physical, "simplecurrentmirror")?;
     let diff_pair = size_block(
         nmos,
         &diff_point,
@@ -289,7 +290,7 @@ pub fn analyze_physical(
         branch_current,
         "g_gm_xcm",
         "r_gds_xcm",
-        None,
+        mirror_limits,
     )?;
     let diff_physical = query_physical(physical, "simplediffpair", diff_pair.sizing, diff_point)?;
     let mirror_physical = query_physical(
@@ -332,7 +333,8 @@ pub fn analyze_physical_mna_diagnostic(
     validate_capacitance_parameters(nmos)?;
     validate_capacitance_parameters(pmos)?;
 
-    let limits = physical_diff_pair_limits(physical)?;
+    let limits = physical_primitive_limits(physical, "simplediffpair")?;
+    let mirror_limits = physical_primitive_limits(physical, "simplecurrentmirror")?;
     let diff_pair = size_block(
         nmos,
         &diff_point,
@@ -347,7 +349,7 @@ pub fn analyze_physical_mna_diagnostic(
         branch_current,
         "g_gm_xcm",
         "r_gds_xcm",
-        None,
+        mirror_limits,
     )?;
     let diff_physical = query_physical(physical, "simplediffpair", diff_pair.sizing, diff_point)?;
     let mirror_physical = query_physical(
@@ -413,7 +415,12 @@ fn size_block(
     let sizing = match limits {
         Some(limits) => model
             .size_for_current_with_limits(point, branch_current, &expressions, limits)?
-            .ok_or_else(|| io::Error::other("simplediffpair cannot reach the requested current within its PCell geometry limits"))?,
+            .ok_or_else(|| {
+                io::Error::other(format!(
+                    "{gm_parameter}: the requested current is not reachable within the \
+                     PCell geometry limits"
+                ))
+            })?,
         None => model.size_for_current(point, branch_current, &expressions)?,
     };
     let nf = f64::from(sizing.nf);
@@ -437,15 +444,18 @@ fn size_block(
     })
 }
 
-fn physical_diff_pair_limits(
+/// Reads the CellKit geometry limits of `primitive` (catalog name) for the PDK
+/// recorded in the physical LUT.
+fn physical_primitive_limits(
     physical: &PhysicalLookupTable,
+    primitive: &str,
 ) -> Result<Option<CurrentSizingLimits>, Box<dyn Error>> {
     let primitives_dir =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../shapeic-cellkit/primitives");
     let catalog = load_primitive_catalog(&primitives_dir)
         .map_err(|error| io::Error::other(format!("could not load CellKit catalog: {error:?}")))?;
     catalog
-        .geometry_limits("simplediffpair", &physical.metadata().pdk)
+        .geometry_limits(primitive, &physical.metadata().pdk)
         .map_err(|message| io::Error::other(message).into())
 }
 
