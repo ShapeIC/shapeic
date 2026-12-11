@@ -16,7 +16,14 @@ extensions = [
     "sphinx.ext.autodoc",
     "sphinx.ext.autosummary",
     "sphinx.ext.intersphinx",
+    "myst_parser",
 ]
+
+# Read Markdown (MyST) pages alongside reStructuredText.
+source_suffix = {
+    ".rst": "restructuredtext",
+    ".md": "markdown",
+}
 
 intersphinx_mapping = {
     "python": ("https://docs.python.org/3/", None),

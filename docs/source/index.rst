@@ -9,6 +9,12 @@ Contents
 --------
 
 .. toctree::
+   :caption: Getting started
+   :titlesonly:
+
+   setup
+
+.. toctree::
    :caption: MNA
    :titlesonly:
 
