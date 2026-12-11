@@ -5,7 +5,6 @@ ngspice using a transistor-level PEX of the complete routed OTA:
 
 ```sh
 export IHP_PDK_ROOT=/path/to/IHP-Open-PDK/ihp-sg13g2
-export SHAPEIC_LAYOUT_PYTHON=shapeic-layout/lut_generation/.venv-ubuntu/bin/python
 
 cargo run --release -p shapeic-core \
   --example ota_4t_physical_verification -- \
@@ -14,6 +13,11 @@ cargo run --release -p shapeic-core \
   shapeic-layout/lut_generation/generated/ihp_sg13g2_ota_physical_v2.npz \
   shapeic-layout/lut_generation/configs/ihp_sg13g2_ota.toml
 ```
+
+The Python helper runs in `shapeic-layout/lut_generation/.venv-ihp` (see
+`docs/setup.md`); set `SHAPEIC_LAYOUT_PYTHON` to use another interpreter. For a
+virtual-environment interpreter the inherited `PYTHONPATH` is removed so the
+container's global packages cannot shadow the pinned ones.
 
 The Python helper receives the `L`, `Wf`, and `nf` selected by the Rust sizing
 step, writes the full OTA GDS, runs Magic, normalizes the extracted bulk nodes,

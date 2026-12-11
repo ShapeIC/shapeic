@@ -4,6 +4,7 @@ __pycache__/
 shapeic-lut/lut_generation/generated/
 shapeic-layout/lut_generation/generated/ihp_sg13g2_ota_physical.npz
 shapeic-layout/lut_generation/work-*/
+shapeic-layout/lut_generation/.venv-*/
 shapeic-layout/lut_generation/generated
 pdks/
 validation/ota_4t/gf180mcuD/outputs

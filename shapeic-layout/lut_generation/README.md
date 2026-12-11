@@ -26,16 +26,23 @@ Generate the deterministic smoke LUT without external EDA tools:
 python3 generate.py configs/ihp_sg13g2_ota_smoke.toml --force
 ```
 
-For real IHP extraction, install the runtime dependencies and the pinned PDK:
+Real extraction runs in a per-PDK virtual environment (`.venv-ihp`,
+`.venv-sky130`, `.venv-gf180`), because the PDK packages pin incompatible
+GDSFactory releases. The environments are installed offline from the lock
+files in `envs/`; see `docs/setup.md` at the repository root. Inside the
+IIC-OSIC-TOOLS container, clear the login profile's `PYTHONPATH` so the
+container's global GDSFactory does not shadow the pinned one:
 
 ```sh
-python3 -m pip install -r requirements-ihp.txt
-python3 -m pip install --no-deps ihp-gdsfactory==2.0.0
+envs/install-env.sh ihp
+env -u PYTHONPATH .venv-ihp/bin/python -m unittest discover -s tests
 ```
 
-The separate `--no-deps` step avoids the unresolved `gdsfactoryplus` /
-`vlsirtools` dependency while retaining every package used by this generator.
-Install Magic, set `PDK_ROOT` and `PDK=ihp-sg13g2`, and use
+`ihp-gdsfactory` 2.0.0 is built from the fork in `shapeic-cellkit/IHP`, not
+taken from PyPI. For an online, unpinned install, use `requirements-ihp.txt`
+and then `python3 -m pip install --no-deps ../../shapeic-cellkit/IHP`.
+
+Magic, `PDK_ROOT` and `PDK=ihp-sg13g2` come from the container; use
 `configs/ihp_sg13g2_ota.toml`. ShapeIC resolves the technology and its Magic
 rcfile through `shapeic-cellkit`; `shapeic-layout` does not install the PDK or
 contain an IHP PCell fallback.
@@ -60,16 +67,17 @@ Networks containing only capacitors are reduced directly in `C`; mixed RC
 networks retain the first-order reduction around `s=0`.
 
 Before the complete run, validate the real backend at `nf=4` for the IHP
-differential pair and at `nf=1` and `nf=50` for the current mirror:
+differential pair and at `nf=2` and `nf=50` for the current mirror (CellKit
+requires an even mirror `nf`):
 
 ```sh
-python3 generate.py configs/ihp_sg13g2_ota_magic_smoke.toml --force
+env -u PYTHONPATH .venv-ihp/bin/python generate.py configs/ihp_sg13g2_ota_magic_smoke.toml --force
 ```
 
 Then generate the complete archive:
 
 ```sh
-python3 generate.py configs/ihp_sg13g2_ota.toml --force
+env -u PYTHONPATH .venv-ihp/bin/python generate.py configs/ihp_sg13g2_ota.toml --force
 ```
 
 The resulting matrices contain only local primitive interconnect parasitics.

@@ -23,7 +23,7 @@ sys.path.insert(0, str(ROOT))
 def _has_ihp_backend() -> bool:
     try:
         return (
-            importlib.metadata.version("gdsfactory") == "9.44.0"
+            importlib.metadata.version("gdsfactory") == "9.45.0"
             and importlib.metadata.version("ihp-gdsfactory") == "2.0.0"
         )
     except importlib.metadata.PackageNotFoundError:
@@ -54,7 +54,11 @@ from shapeic_layout_generation.device_capacitance import Geometry
 from shapeic_layout_generation.device_correction import (
     validate_device_correction,
 )
-from shapeic_layout_generation.extractor import parse_rc_spice, write_magic_pex
+from shapeic_layout_generation.extractor import (
+    canonicalize_subcircuit_ports,
+    parse_rc_spice,
+    write_magic_pex,
+)
 from shapeic_layout_generation.generator import _generate_primitive, generate
 from shapeic_layout_generation.macro_pex import (
     prepare_macro_pex,
@@ -1082,7 +1086,7 @@ vds = [0.5]
                 descriptor = cellkit.catalog.primitive_descriptor_for_lut(primitive)
                 layout = cellkit.catalog.primitive(descriptor.catalog_name)
                 finger_counts = (
-                    (4,) if primitive == "simplediffpair" else (1, 20)
+                    (4,) if primitive == "simplediffpair" else (2, 20)
                 )
                 for nf in finger_counts:
                     point = root / f"{primitive}-nf{nf}"
@@ -1100,7 +1104,10 @@ vds = [0.5]
                         work_directory=point / "magic",
                     )
                     cellkit.technology.validate_primitive_pex(
-                        extracted.spice_path.read_text(encoding="utf-8"),
+                        canonicalize_subcircuit_ports(
+                            extracted.spice_path.read_text(encoding="utf-8"),
+                            layout.port_order,
+                        ),
                         primitive,
                         layout.polarity,
                         layout.port_order,
@@ -1123,7 +1130,7 @@ vds = [0.5]
             rendered = cellkit.catalog.macro_layout("ota_4t").render(
                 {
                     "xdp": cellkit.geometry(0.8e-6, 9.0e-6, 4),
-                    "xcm": cellkit.geometry(0.4e-6, 5.0e-6, 1),
+                    "xcm": cellkit.geometry(0.4e-6, 5.0e-6, 2),
                 }
             )
             rendered.component.write_gds(gds)

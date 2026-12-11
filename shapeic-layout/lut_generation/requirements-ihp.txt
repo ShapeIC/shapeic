@@ -1,5 +1,8 @@
 -r requirements.txt
-# ihp-gdsfactory is installed separately with --no-deps; see README.md.
-gdsfactory~=9.44.0
-sax~=0.17.0
+# Loose IHP pins for an online install. The reproducible environment is
+# envs/ihp.lock, installed offline with envs/install-env.sh (see docs/setup.md).
+# ihp-gdsfactory 2.0.0 comes from the fork in shapeic-cellkit/IHP and is
+# installed separately with --no-deps; see README.md.
+gdsfactory~=9.45.0
+gplugins[sax]~=2.1.0
 scikit-rf>=1.0.0

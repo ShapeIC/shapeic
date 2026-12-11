@@ -229,6 +229,13 @@ struct PexManifest {
     capacitor_count: usize,
 }
 
+fn is_virtualenv_python(python: &Path) -> bool {
+    python
+        .parent()
+        .and_then(Path::parent)
+        .is_some_and(|root| root.join("pyvenv.cfg").is_file())
+}
+
 fn generate_pex(
     manifest: &Path,
     output_root: &Path,
@@ -240,7 +247,7 @@ fn generate_pex(
     let python = env::var_os("SHAPEIC_LAYOUT_PYTHON")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            let project_python = layout_root.join(".venv-ubuntu/bin/python");
+            let project_python = layout_root.join(".venv-ihp/bin/python");
             if project_python.is_file() {
                 project_python
             } else {
@@ -266,6 +273,11 @@ fn generate_pex(
         .arg("--mirror-nf")
         .arg(mirror.nf.to_string())
         .current_dir(manifest.join(".."));
+    if is_virtualenv_python(&python) {
+        // The IIC-OSIC-TOOLS login profile exports a PYTHONPATH with the
+        // container's global gdsfactory, which would shadow the pinned venv.
+        command.env_remove("PYTHONPATH");
+    }
     if env::var_os("IHP_PDK_ROOT").is_none() {
         let fallback = env::var_os("PDK_ROOT")
             .map(PathBuf::from)
