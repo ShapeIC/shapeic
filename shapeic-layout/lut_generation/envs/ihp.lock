@@ -1,4 +1,4 @@
-# Pinned ihp layout environment (Python 3.12, offline install; see envs/README.md).
+# Pinned ihp layout environment (Python 3.12, offline install; see docs/source/setup.md).
 # ihp-gdsfactory 2.0.0 is built from the shapeic-cellkit/IHP fork, not PyPI.
 absl-py==2.5.0
 aenum==3.1.17

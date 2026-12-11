@@ -15,7 +15,7 @@ cargo run --release -p shapeic-core \
 ```
 
 The Python helper runs in `shapeic-layout/lut_generation/.venv-ihp` (see
-`docs/setup.md`); set `SHAPEIC_LAYOUT_PYTHON` to use another interpreter. For a
+`docs/source/setup.md`); set `SHAPEIC_LAYOUT_PYTHON` to use another interpreter. For a
 virtual-environment interpreter the inherited `PYTHONPATH` is removed so the
 container's global packages cannot shadow the pinned ones.
 

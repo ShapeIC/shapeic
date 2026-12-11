@@ -29,7 +29,7 @@ python3 generate.py configs/ihp_sg13g2_ota_smoke.toml --force
 Real extraction runs in a per-PDK virtual environment (`.venv-ihp`,
 `.venv-sky130`, `.venv-gf180`), because the PDK packages pin incompatible
 GDSFactory releases. The environments are installed offline from the lock
-files in `envs/`; see `docs/setup.md` at the repository root. Inside the
+files in `envs/`; see `docs/source/setup.md` at the repository root. Inside the
 IIC-OSIC-TOOLS container, clear the login profile's `PYTHONPATH` so the
 container's global GDSFactory does not shadow the pinned one:
 

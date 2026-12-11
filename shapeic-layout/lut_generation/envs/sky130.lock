@@ -1,4 +1,4 @@
-# Pinned sky130 layout environment (Python 3.12, offline install; see envs/README.md).
+# Pinned sky130 layout environment (Python 3.12, offline install; see docs/source/setup.md).
 aenum==3.1.17
 annotated-doc==0.0.5
 annotated-types==0.8.0
